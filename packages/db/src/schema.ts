@@ -6,6 +6,7 @@ import {
   boolean,
   check,
   customType,
+  index,
   integer,
   jsonb,
   pgTable,
@@ -45,16 +46,21 @@ export const magicLinks = pgTable('magic_links', {
 });
 
 // Mobile apps log in with a code from the mail, a link can't open the app
-export const loginCodes = pgTable('login_codes', {
-  id: uuid('id').defaultRandom().primaryKey(),
-  email: varchar('email', { length: 255 }).notNull(),
-  codeHash: varchar('code_hash', { length: 64 }).notNull(),
-  updatesOptIn: boolean('updates_opt_in').default(false).notNull(),
-  attempts: integer('attempts').default(0).notNull(),
-  expiresAt: timestamp('expires_at').notNull(),
-  usedAt: timestamp('used_at'),
-  createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+// A code is checked by its address, the index keeps that from reading every code ever sent
+export const loginCodes = pgTable(
+  'login_codes',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    email: varchar('email', { length: 255 }).notNull(),
+    codeHash: varchar('code_hash', { length: 64 }).notNull(),
+    updatesOptIn: boolean('updates_opt_in').default(false).notNull(),
+    attempts: integer('attempts').default(0).notNull(),
+    expiresAt: timestamp('expires_at').notNull(),
+    usedAt: timestamp('used_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('login_codes_email_index').on(table.email)],
+);
 
 export const sessions = pgTable('sessions', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -68,19 +74,23 @@ export const sessions = pgTable('sessions', {
 
 // Passkeys, added by a logged-in user (README, „Passkeys“). The id is the
 // credential ID in base64url, the authenticator sends it with every login.
-export const passkeys = pgTable('passkeys', {
-  id: varchar('id', { length: 1400 }).primaryKey(),
-  userId: uuid('user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
-    .notNull(),
-  publicKey: bytea('public_key').notNull(),
-  counter: bigint('counter', { mode: 'number' }).notNull(),
-  transports: jsonb('transports').$type<string[]>(),
-  // Synced by a password manager, else bound to one device
-  backedUp: boolean('backed_up').notNull(),
-  lastUsedAt: timestamp('last_used_at'),
-  createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+export const passkeys = pgTable(
+  'passkeys',
+  {
+    id: varchar('id', { length: 1400 }).primaryKey(),
+    userId: uuid('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    publicKey: bytea('public_key').notNull(),
+    counter: bigint('counter', { mode: 'number' }).notNull(),
+    transports: jsonb('transports').$type<string[]>(),
+    // Synced by a password manager, else bound to one device
+    backedUp: boolean('backed_up').notNull(),
+    lastUsedAt: timestamp('last_used_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('passkeys_user_id_index').on(table.userId)],
+);
 
 // Challenges of running passkey ceremonies, single use. userId is set while
 // adding a passkey, null for a login.
@@ -149,6 +159,10 @@ export const updateDeliveries = pgTable(
   },
   (table) => [
     unique().on(table.updateId, table.userId),
+    // deliverNext runs once per mail: the pace check and the next pending row
+    // must not read every delivery, or sending to n accounts costs n².
+    index('update_deliveries_attempted_at_index').on(table.attemptedAt),
+    index('update_deliveries_pending_index').on(table.createdAt).where(sql`${table.status} = 'pending'`),
     check('update_deliveries_status', sql`${table.status} in ('pending', 'sent', 'failed', 'skipped')`),
     check('update_deliveries_attempts', sql`${table.attempts} >= 0`),
   ],
@@ -177,6 +191,9 @@ export const payments = pgTable(
   },
   (table) => [
     unique().on(table.backend, table.invoiceId),
+    // The payments of one account, and the pending ones the worker polls
+    index('payments_user_id_created_at_index').on(table.userId, table.createdAt),
+    index('payments_pending_index').on(table.createdAt).where(sql`${table.status} = 'pending'`),
     check('payments_sats', sql`${table.sats} > 0`),
     check('payments_status', sql`${table.status} in ('pending', 'paid', 'expired')`),
     check('payments_paid_at', sql`(${table.status} = 'paid') = (${table.paidAt} is not null)`),

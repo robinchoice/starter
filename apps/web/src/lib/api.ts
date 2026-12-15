@@ -17,7 +17,7 @@ export class ApiError extends Error {
 }
 
 function noteError(method: string, path: string, status: number | string) {
-  recentErrors.unshift(`${method} /api/v1${path} → ${status}`);
+  recentErrors.unshift(`${method} /api/v1${path.split(/[?#]/, 1)[0]} → ${status}`);
   recentErrors.length = Math.min(recentErrors.length, 5);
 }
 
@@ -29,6 +29,7 @@ async function request<T>(method: string, path: string, body?: unknown, silent =
   const res = await fetch(`/api/v1${path}`, {
     method,
     headers,
+    referrerPolicy: 'origin',
     body: body === undefined ? null : JSON.stringify(body),
   }).catch((err) => {
     noteError(method, path, 'offline');

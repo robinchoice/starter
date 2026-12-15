@@ -1,5 +1,5 @@
 import { LIVE } from '@app/shared/app';
-import { expect, test } from '@playwright/test';
+import { expect, type Route, test } from '@playwright/test';
 import postgres from 'postgres';
 import { logIn } from './login';
 
@@ -65,6 +65,119 @@ test('the header takes ideas without a screenshot', async ({ page }) => {
 
   const [report] = await reports(email);
   expect(report).toMatchObject({ kind: 'idea', screenshot: null });
+});
+
+for (const name of ['Fehler melden', 'Feedback geben']) {
+  test(`regression: ${name} opens by keyboard, keeps focus and returns it on escape and success`, async ({ page }) => {
+    await logIn(page);
+    await page.getByRole('checkbox', { name: 'Testmodus' }).check();
+    await page.route('**/api/v1/feedback', (route) => route.fulfill({ json: { ok: true } }));
+    const trigger = page.getByRole('button', { name });
+    const panel = page.getByRole('dialog', { name });
+    const field = panel.getByRole('textbox');
+    await trigger.press('Enter');
+    await expect(field).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(panel.getByRole('button', { name: 'Schließen' })).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(panel.locator('summary')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(panel.getByRole('button', { name: 'Schließen' })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(trigger).toBeFocused();
+
+    await page.keyboard.press('Space');
+    await expect(field).toBeFocused();
+    await field.fill('ABCDE');
+    const send = panel.getByRole('button', { name: 'Senden', exact: true });
+    await send.press('Tab');
+    await expect(panel.getByRole('button', { name: 'Schließen' })).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(send).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(trigger).toBeFocused();
+  });
+}
+
+test('regression: reopening feedback before the queued close event loses the new dialog', async ({ page }) => {
+  await logIn(page);
+  await page.getByRole('button', { name: 'Feedback geben' }).press('Enter');
+  const panel = page.getByRole('dialog');
+  await panel.getByRole('textbox').fill('Previous draft');
+  await panel.evaluate(async (dialog) => {
+    if (!(dialog instanceof HTMLDialogElement)) throw new Error('Expected a native dialog');
+    dialog.requestClose();
+    await Promise.resolve();
+    if (document.activeElement instanceof HTMLButtonElement) document.activeElement.click();
+  });
+  await expect(panel.getByRole('textbox')).toHaveValue('');
+});
+
+test('regression: a late response closes a new feedback draft', async ({ page }) => {
+  await logIn(page);
+  await page.getByRole('checkbox', { name: 'Testmodus' }).check();
+  const pending = Promise.withResolvers<Route>();
+  await page.route('**/api/v1/feedback', (route) => pending.resolve(route));
+  await page.getByRole('button', { name: 'Fehler melden' }).click();
+  const panel = page.getByRole('dialog');
+  await panel.getByRole('textbox').fill('Synthetic bug');
+  await panel.getByRole('button', { name: 'Senden', exact: true }).click();
+  const request = await pending.promise;
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await page.getByRole('button', { name: 'Feedback geben' }).click();
+  await panel.getByRole('textbox').fill('Unsaved idea');
+  await request.fulfill({ json: { ok: true } });
+  await expect(page.getByText('Danke! Wir melden uns per Mail.')).toBeVisible();
+  await expect(panel.getByRole('textbox')).toHaveValue('Unsaved idea');
+});
+
+test('regression: the disabled send button gives no reason for short feedback', async ({ page }) => {
+  await logIn(page);
+  await page.getByRole('button', { name: 'Feedback geben' }).click();
+  const panel = page.getByRole('dialog');
+  const field = panel.getByRole('textbox');
+  const send = panel.getByRole('button', { name: 'Senden', exact: true });
+  const hint = 'Schreib bitte mindestens 5 Zeichen.';
+  for (const value of ['a', 'ab', 'abc', 'abcd', ' abcd ']) {
+    await field.fill(value);
+    await expect(send).toBeDisabled();
+    await expect(panel.getByText(hint)).toBeVisible();
+    await expect(field).toHaveAccessibleDescription(hint);
+  }
+  await field.fill('abcde');
+  await expect(send).toBeEnabled();
+  await expect(panel.getByText(hint)).toBeHidden();
+});
+
+test('regression: feedback includes query parameters from failed requests and the current page', async ({ page }) => {
+  await logIn(page);
+  await page.route('**/api/v1/updates/unsubscribe?*', (route) =>
+    route.fulfill({ status: 400, json: { error: 'Synthetic error' } }),
+  );
+  await page.goto('/unsubscribe?token=synthetic-token');
+  await expect(page.getByText('Synthetic error')).toBeVisible();
+  expect(errors.shift()).toContain('Failed to load resource: the server responded with a status of 400');
+
+  // Use client-side navigation to keep the recent API errors.
+  await page.evaluate(() => {
+    const link = document.createElement('a');
+    link.href = '/dashboard?view=synthetic-view';
+    document.body.append(link);
+    link.click();
+  });
+  await page.getByRole('button', { name: 'Feedback geben' }).click();
+  const panel = page.getByRole('dialog');
+  await panel.locator('summary').click();
+  const error = 'POST /api/v1/updates/unsubscribe → 400';
+  await expect(panel.getByText(error, { exact: true })).toBeVisible();
+  await panel.getByRole('textbox').fill('Synthetic feedback');
+  await page.route('**/api/v1/feedback', (route) => route.fulfill({ json: { ok: true } }));
+  const posted = page.waitForRequest('**/api/v1/feedback');
+  await panel.getByRole('button', { name: 'Senden', exact: true }).click();
+  const request = await posted;
+  expect(request.postDataJSON().context).toMatchObject({ page: '/dashboard', errors: [error] });
+  expect(request.headers().referer).not.toContain('synthetic-view');
 });
 
 test('the test mode switch in the footer hides the bug button', async ({ page }) => {

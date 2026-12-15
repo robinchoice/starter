@@ -3,6 +3,7 @@
   import { bandColor, bandGradient, DEEP, GLOW } from '@app/shared/band';
   import PleasanceFooter from '#lib/components/PleasanceFooter.svelte';
   import Toasts from '#lib/components/Toasts.svelte';
+  import { feedback } from '#lib/feedback.svelte.ts';
   import { t } from '#lib/i18n.ts';
   import { page } from '$app/state';
 
@@ -44,7 +45,7 @@
     {@render children()}
   </div>
   <PleasanceFooter />
-  <Toasts />
+  {#if !feedback.kind}<Toasts />{/if}
 </div>
 
 <style>

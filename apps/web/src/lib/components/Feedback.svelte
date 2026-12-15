@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { tick } from 'svelte';
   import { z } from 'zod';
   import { auth } from '#lib/auth.svelte.ts';
   import Button from '#lib/components/Button.svelte';
+  import Toasts from '#lib/components/Toasts.svelte';
   import {
     closeFeedback,
     feedback,
@@ -37,7 +37,10 @@
   let message = $state('');
   let sending = $state(false);
   let marking = $state(false);
-  let textarea = $state<HTMLTextAreaElement>();
+  let panel: HTMLDialogElement;
+  let marker: HTMLDialogElement;
+  const tooShort = $derived(message.trim().length < 5);
+  let dragged = false;
 
   // Stays on screen when the window shrinks
   const x = $derived(Math.min(Math.max(0, saved?.x ?? width - SIZE - 16), width - SIZE));
@@ -59,33 +62,51 @@
   }
 
   function up() {
-    if (drag?.moved) localStorage.setItem(STORAGE_KEY, JSON.stringify({ x, y }));
-    else if (drag) report();
+    dragged = drag?.moved ?? false;
+    if (dragged) localStorage.setItem(STORAGE_KEY, JSON.stringify({ x, y }));
     drag = null;
   }
 
   // The screenshot is taken before the panel opens, so it shows the problem.
-  async function report() {
+  async function report(e: MouseEvent) {
+    if (capturing || (e.detail && dragged)) return;
     capturing = true;
     const screenshot = await takeScreenshot().catch(() => null);
     flash = true;
     setTimeout(() => (flash = false), 350);
-    openFeedback('bug', screenshot);
+    if (!feedback.kind) openFeedback('bug', screenshot);
     capturing = false;
   }
 
-  $effect(() => {
-    if (!feedback.kind) return;
+  function modal(dialog: HTMLDialogElement) {
+    dialog.showModal();
+    dialog.querySelector('textarea')?.focus();
+  }
+
+  function wrapTab(e: KeyboardEvent) {
+    if (e.key !== 'Tab' || !(e.currentTarget instanceof HTMLDialogElement)) return;
+    const items = e.currentTarget.querySelectorAll<HTMLElement>('button:enabled, textarea, summary');
+    const first = items[0]!;
+    const last = items[items.length - 1]!;
+    if (e.target !== (e.shiftKey ? first : last)) return;
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  }
+
+  // The native close event can arrive after the trigger has already been pressed again.
+  function closePanel() {
+    panel.close();
     message = '';
-    tick().then(() => textarea?.focus());
-  });
+    closeFeedback();
+  }
 
   async function send(e: SubmitEvent) {
     e.preventDefault();
+    const dialog = panel;
     sending = true;
     try {
       await sendFeedback(message.trim());
-      closeFeedback();
+      if (panel === dialog) closePanel();
       toast(t().feedbackThanks);
     } catch {
       // The API client already shows the error as a toast
@@ -131,14 +152,7 @@
 
   async function finishMark() {
     feedback.screenshot = await markScreenshot(feedback.screenshot!, rect!);
-    marking = false;
-    rect = null;
-  }
-
-  function keydown(e: KeyboardEvent) {
-    if (e.key !== 'Escape') return;
-    if (marking) marking = false;
-    else if (feedback.kind) closeFeedback();
+    marker.close();
   }
 
   const contextRows = $derived(
@@ -154,9 +168,9 @@
   );
 </script>
 
-<svelte:window bind:innerWidth={width} bind:innerHeight={height} onkeydown={keydown} />
+<svelte:window bind:innerWidth={width} bind:innerHeight={height} />
 
-{#if auth.user && testMode.on && !feedback.kind && !capturing && width}
+{#if auth.user && testMode.on && width}
   <button
     type="button"
     class="bug"
@@ -168,6 +182,8 @@
     onpointerdown={down}
     onpointermove={move}
     onpointerup={up}
+    onpointercancel={() => (drag = null)}
+    onclick={report}
   >
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <path d="M9 7.1V6a3 3 0 1 1 6 0v1.1" />
@@ -180,19 +196,32 @@
 {#if flash}<div class="flash" data-feedback-ignore></div>{/if}
 
 {#if feedback.kind && auth.user}
-  <button type="button" class="scrim" data-feedback-ignore tabindex="-1" aria-label={t().close} onclick={closeFeedback}
-  ></button>
-  <div class="panel" data-feedback-ignore role="dialog" aria-modal="true" aria-labelledby="feedback-title">
-    <button type="button" class="close" aria-label={t().close} onclick={closeFeedback}>×</button>
+  <dialog
+    bind:this={panel}
+    use:modal
+    class="panel"
+    data-feedback-ignore
+    aria-labelledby="feedback-title"
+    closedby="any"
+    onkeydown={wrapTab}
+    oncancel={(e) => {
+      e.preventDefault();
+      closePanel();
+    }}
+  >
+    <button type="button" class="close" aria-label={t().close} onclick={closePanel}>×</button>
     <h2 id="feedback-title">{feedback.kind === 'bug' ? t().reportBug : t().giveFeedback}</h2>
     <form onsubmit={send}>
       <textarea
-        bind:this={textarea}
         bind:value={message}
         aria-labelledby="feedback-title"
+        aria-describedby="feedback-minimum"
         placeholder={feedback.kind === 'bug' ? t().bugPlaceholder : t().ideaPlaceholder}
         maxlength="5000"
       ></textarea>
+      <span class="hint" id="feedback-minimum" aria-live="polite">
+        {tooShort && message.length ? t().feedbackTooShort : ''}
+      </span>
       {#if feedback.screenshot}
         <img class="shot" src={feedback.screenshot} alt="Screenshot" />
         <div class="links">
@@ -211,16 +240,28 @@
         </dl>
       </details>
       <p class="hint">{t().feedbackPublic} {t().repliesTo(auth.user.email)}</p>
-      <Button type="submit" loading={sending} disabled={message.trim().length < 5}>{t().send}</Button>
+      <Button type="submit" loading={sending} disabled={tooShort}>{t().send}</Button>
     </form>
-  </div>
+    <Toasts />
+  </dialog>
 {/if}
 
 {#if marking && feedback.screenshot}
-  <div class="mark" data-feedback-ignore>
+  <dialog
+    bind:this={marker}
+    use:modal
+    class="mark"
+    data-feedback-ignore
+    aria-label={t().markSpot}
+    onkeydown={wrapTab}
+    onclose={() => {
+      marking = false;
+      rect = null;
+    }}
+  >
     <div class="toolbar">
       <span>{t().markHint}</span>
-      <Button variant="secondary" onclick={() => (marking = false)}>{t().cancel}</Button>
+      <Button variant="secondary" onclick={() => marker.close()}>{t().cancel}</Button>
       <Button disabled={!rect} onclick={finishMark}>{t().done}</Button>
     </div>
     <div
@@ -241,7 +282,7 @@
         ></div>
       {/if}
     </div>
-  </div>
+  </dialog>
 {/if}
 
 <style>
@@ -263,6 +304,9 @@
   }
   .bug:hover {
     opacity: 1;
+  }
+  .bug:has(~ .panel[open]) {
+    visibility: hidden;
   }
   .bug svg {
     width: 22px;
@@ -289,21 +333,21 @@
       opacity: 0;
     }
   }
-  .scrim {
+  dialog {
     position: fixed;
-    z-index: 40;
     inset: 0;
+    max-width: 100%;
+    max-height: 100%;
+    height: 100%;
     padding: 0;
     border: none;
-    background: rgb(14 13 18 / 0.35);
-    cursor: default;
+    color: inherit;
   }
-  .panel {
-    position: fixed;
-    z-index: 41;
-    top: 0;
-    right: 0;
-    bottom: 0;
+  .panel::backdrop {
+    background: rgb(14 13 18 / 0.35);
+  }
+  .panel[open] {
+    margin: 0 0 0 auto;
     display: flex;
     width: min(420px, 100%);
     flex-direction: column;
@@ -315,10 +359,10 @@
     box-shadow: -8px 0 30px rgb(0 0 0 / 0.15);
   }
   @media (max-width: 640px) {
-    .panel {
-      top: auto;
-      left: 0;
-      width: auto;
+    .panel[open] {
+      margin: auto 0 0;
+      width: 100%;
+      height: fit-content;
       max-height: 90dvh;
       border-radius: 20px 20px 0 0;
     }
@@ -403,15 +447,16 @@
     font-size: 0.8rem;
     word-break: break-word;
   }
+  #feedback-minimum:empty {
+    display: none;
+  }
   .hint {
     margin: 0;
     color: var(--muted);
     font-size: 0.85rem;
   }
-  .mark {
-    position: fixed;
-    z-index: 50;
-    inset: 0;
+  .mark[open] {
+    width: 100%;
     display: flex;
     flex-direction: column;
     background: rgb(14 13 18 / 0.85);

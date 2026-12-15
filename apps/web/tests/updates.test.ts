@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, type Route, test } from '@playwright/test';
 import postgres from 'postgres';
 import { logIn } from './login';
 
@@ -99,4 +99,30 @@ test('others see no updates page and get 403 from the API', async ({ page }) => 
   await expect(page.getByRole('link', { name: 'Updates' })).toBeHidden();
   const res = await page.request.get('/api/v1/updates');
   expect(res.status()).toBe(403);
+});
+
+test('regression: saving a draft blocks other update actions until the request finishes', async ({ page }) => {
+  await logIn(page, 'e2e-admin@example.com');
+  await page.getByRole('link', { name: 'Updates' }).click();
+  const create = page.getByRole('button', { name: 'Neues Update' });
+  await create.click();
+  const save = page.getByRole('button', { name: 'Speichern' });
+  const remove = page.getByRole('button', { name: 'Entwurf löschen' });
+  const testMail = page.getByRole('button', { name: 'Testmail an mich' });
+  const pending = Promise.withResolvers<Route>();
+  await page.route('**/api/v1/updates/*', (route) =>
+    route.request().method() === 'PUT' ? pending.resolve(route) : route.continue(),
+  );
+  await save.click();
+  const request = await pending.promise;
+  await expect(page.getByLabel('Titel')).toBeDisabled();
+  await expect(page.getByLabel('Features')).toBeDisabled();
+  await expect(remove).toBeDisabled();
+  await expect(testMail).toBeDisabled();
+  await expect(create).toBeDisabled();
+  await request.continue();
+  await expect(page.getByText('Gespeichert')).toBeVisible();
+  await expect(remove).toBeEnabled();
+  await expect(testMail).toBeEnabled();
+  await expect(create).toBeEnabled();
 });

@@ -64,6 +64,7 @@
   }
 
   async function run(name: string, action: () => Promise<void>) {
+    if (busy) return;
     busy = name;
     try {
       await action();
@@ -122,11 +123,14 @@
   function pickImage(e: Event) {
     const file = (e.currentTarget as HTMLInputElement).files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      image = String(reader.result).split(',')[1];
-    };
-    reader.readAsDataURL(file);
+    run('image', async () => {
+      const reader = new FileReader();
+      await new Promise((resolve) => {
+        reader.onloadend = resolve;
+        reader.readAsDataURL(file);
+      });
+      if (typeof reader.result === 'string') image = reader.result.split(',')[1];
+    });
   }
 
   onMount(() => {
@@ -140,7 +144,7 @@
   <p>{t().adminOnly}</p>
 {:else}
   <p class="muted">{t().updatesIntro}</p>
-  <div class="layout">
+  <fieldset class="layout" disabled={!!busy} aria-label={t().updates}>
     <nav>
       <Button onclick={create} loading={busy === 'create'}>{t().newUpdate}</Button>
       {#each [[t().drafts, drafts], [t().sentUpdates, sent]] as const as [heading, items]}
@@ -148,7 +152,6 @@
           <h3>{heading}</h3>
           {#each items as update (update.id)}
             <button type="button" class="item" class:on={update.id === selectedId}
-              disabled={!!busy}
               onclick={() => select(update)}>
               <strong>{update.content[page.data.locale as Locale].title || t().untitled}</strong>
               <small>{update.sentAt ? date(update.sentAt) : update.slug ? t().fromFile(update.slug) : date(update.createdAt)}</small>
@@ -229,7 +232,7 @@
         {/key}
       </section>
     {/if}
-  </div>
+  </fieldset>
 {/if}
 
 <style>
@@ -237,6 +240,10 @@
     color: var(--muted);
   }
   .layout {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    min-width: 0;
     display: grid;
     grid-template-columns: 240px minmax(0, 1fr);
     gap: 1.5rem;

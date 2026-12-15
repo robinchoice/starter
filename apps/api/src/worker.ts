@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createDb } from '@app/db';
 import { sql } from 'drizzle-orm';
 import { lightning } from './lib/lightning';
+import { cleanupLogins } from './lib/login-cleanup';
 import { refreshPending } from './lib/payments';
 import { deliverNext } from './lib/updates';
 import { captureException } from './monitoring';
@@ -61,7 +62,17 @@ async function payments() {
   }
 }
 
-await Promise.all([mails(), payments()]);
+async function cleanup() {
+  while (!stop.signal.aborted) {
+    await cleanupLogins(db).catch((err) => {
+      console.error('[worker] Login cleanup failed:', err);
+      captureException(err);
+    });
+    await sleep(60_000, undefined, { signal: stop.signal }).catch(() => {});
+  }
+}
+
+await Promise.all([mails(), payments(), cleanup()]);
 
 await server.stop();
 await db.$client.end();

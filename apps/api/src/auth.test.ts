@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, beforeEach, expect, setSystemTime, spyOn, test } from 'bun:test';
 import { createDb, migrateDb } from '@app/db';
-import { passkeys, rateLimits, sessions, users } from '@app/db/schema';
+import { loginCodes, magicLinks, passkeys, rateLimits, sessions, users } from '@app/db/schema';
 import { APP_ID } from '@app/shared/app';
 import { messages } from '@app/shared/messages';
 import { eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { createApp } from './app';
 import { issueSession } from './lib/login';
+import { cleanupLogins } from './lib/login-cleanup';
 import { relyingParty } from './lib/passkeys';
 import { generateToken, hashToken } from './middleware/auth';
 import { altchaPayload, body, read } from './testing';
@@ -472,4 +473,40 @@ test('the boot refuses Android fingerprints that are no SHA-256 as AA:BB:…', a
     expect(code).not.toBe(0);
     expect(err).toContain('ANDROID_CERT_SHA256');
   }
+});
+
+test('regression: expired login links, codes and sessions accumulate without daily cleanup', async () => {
+  const claim = eq(rateLimits.key, 'worker:cleanup-logins');
+  await db.delete(rateLimits).where(claim);
+  const email = freshEmail();
+  const [user] = await db.insert(users).values({ email, name: 'Lena' }).returning();
+  const expiry = (hours: number) => new Date(Date.now() + hours * 3_600_000);
+  const old = expiry(-25);
+  const recent = expiry(-23);
+  const active = expiry(1);
+  for (const expiresAt of [old, recent, active]) {
+    await db.insert(magicLinks).values({ email, tokenHash: crypto.randomUUID(), expiresAt });
+    await db.insert(loginCodes).values({ email, codeHash: crypto.randomUUID(), expiresAt });
+    await db.insert(sessions).values({ userId: user!.id, tokenHash: crypto.randomUUID(), expiresAt });
+  }
+
+  await cleanupLogins(db);
+  for (const table of [magicLinks, loginCodes]) {
+    const rows = await db.select().from(table).where(eq(table.email, email)).orderBy(table.expiresAt);
+    expect(rows.map((row) => row.expiresAt)).toEqual([recent, active]);
+  }
+  const rows = await db.select().from(sessions).where(eq(sessions.userId, user!.id)).orderBy(sessions.expiresAt);
+  expect(rows.map((row) => row.expiresAt)).toEqual([recent, active]);
+
+  const tokenHash = crypto.randomUUID();
+  await db.insert(magicLinks).values({ email, tokenHash, expiresAt: old });
+  await cleanupLogins(db);
+  expect(await db.select().from(magicLinks).where(eq(magicLinks.tokenHash, tokenHash))).toHaveLength(1);
+
+  await db
+    .update(rateLimits)
+    .set({ resetAt: new Date(0) })
+    .where(claim);
+  await cleanupLogins(db);
+  expect(await db.select().from(magicLinks).where(eq(magicLinks.tokenHash, tokenHash))).toHaveLength(0);
 });
